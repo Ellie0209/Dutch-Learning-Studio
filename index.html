@@ -73,8 +73,56 @@ header{display:flex;justify-content:space-between;align-items:center;gap:16px}.b
 <div id="modalWrap" class="modalwrap hidden"><div class="modal"><button type="button" id="closeModal" class="close">×</button><div id="modalBody"></div></div></div>
 <script>
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
-let lang=localStorage.getItem('nl-ui-lang')||'ko';
-function applyLang(){document.documentElement.lang=lang;$$('[data-ko][data-en]').forEach(el=>el.textContent=el.dataset[lang]);$$('.lang').forEach(b=>b.classList.toggle('active',b.dataset.lang===lang));localStorage.setItem('nl-ui-lang',lang)}
+// Dutch storage guard: existing keys and record formats remain readable.
+const nlLevels=['A1','A2','B1','B2','C1','C2'];
+const nlSnapshots=new WeakMap();
+const nlBank=name=>({write:writingBank,read:readingBank,speak:speakingBank,listen:listeningBank})[name];
+const nlKey=name=>'nl-'+name+'-state';
+const nlBlank=level=>({level,index:0,score:0,done:0});
+const nlObject=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+function nlNotice(code){
+ const messages={read:['저장 기록을 읽을 수 없습니다. 기존 기록은 변경하지 않았습니다.','Saved records could not be read. Existing records were not changed.'],conflict:['다른 탭에서 기록이 변경되었습니다. 입력 내용을 복사한 뒤 화면을 다시 열어 주세요.','Another tab changed this record. Copy your input, then reopen this screen.'],write:['저장하지 못했습니다. 화면에 남은 내용을 복사하거나 다시 시도하세요.','Save failed. Copy the text or retry.'],partial:['작문은 저장되었지만 진도는 저장되지 않았습니다. 같은 화면에서 다시 시도하세요.','Draft saved, but progress was not saved. Retry on this screen.'],lock:['이 브라우저에서는 안전한 탭 간 저장을 지원하지 않습니다. 입력 내용을 복사해 주세요.','Safe cross-tab saving is unavailable in this browser. Copy your input.'],saved:['저장되었습니다.','Saved.']};
+ let el=document.getElementById('nlStorageNotice');
+ if(!el){el=document.createElement('div');el.id='nlStorageNotice';el.setAttribute('role','status');el.setAttribute('aria-live','polite');el.style.cssText='position:fixed;top:0;left:0;right:0;z-index:99999;padding:10px;text-align:center;background:#fff1d6;color:#713f12;white-space:normal';document.body.append(el)}
+ el.hidden=!code;el.textContent=code?messages[code][lang==='ko'?0:1]:'';
+}
+function nlRead(key){try{return {ok:true,raw:localStorage.getItem(key)}}catch{nlNotice('read');return {ok:false,raw:null}}}
+function nlValidateState(name,s){
+ if(!nlObject(s)||!nlLevels.includes(s.level)||!nlBank(name)?.[s.level]?.length||!['index','score','done'].every(k=>Number.isSafeInteger(s[k])&&s[k]>=0)||s.index>=nlBank(name)[s.level].length||s.score>s.done)throw Error('Invalid skill state');
+ if(s._nlAnswered!==undefined&&(!Number.isSafeInteger(s._nlAnswered)||s._nlAnswered<0||!['read','listen'].includes(name)||s._nlAnswered>=(name==='read'?nlBank(name)[s.level][s.index][3].length:nlBank(name)[s.level][s.index].choices.length)))throw Error('Invalid answer marker');
+ if(s._nlByLevel!==undefined){if(!nlObject(s._nlByLevel))throw Error('Invalid level archive');for(const [lv,v] of Object.entries(s._nlByLevel)){if(!nlLevels.includes(lv)||!nlObject(v)||v.level!==lv||'_nlByLevel' in v)throw Error('Invalid archive');nlValidateState(name,v)}}
+ return s;
+}
+function skillState(name){
+ const r=nlRead(nlKey(name));if(!r.ok)return null;
+ try{const s=nlValidateState(name,r.raw===null?nlBlank('A1'):JSON.parse(r.raw));nlSnapshots.set(s,{name,raw:r.raw});return s}catch{nlNotice('read');return null}
+}
+function nlDone(){const r=nlRead('nl-done');if(!r.ok)return null;try{const d=r.raw===null?{}:JSON.parse(r.raw);if(!nlObject(d)||Object.entries(d).some(([k,v])=>!/^((A|B|C)[12])-\d+$/.test(k)||![0,1,true,false].includes(v)))throw Error('Invalid lesson records');return d}catch{nlNotice('read');return null}}
+// Web Locks serialize all patched writers on the same origin. No unsafe fallback.
+async function nlLocked(work){if(!navigator.locks?.request){nlNotice('lock');return false}try{return await navigator.locks.request('nl-learning-storage-v1',{mode:'exclusive'},work)}catch{nlNotice('write');return false}}
+function nlMatch(key,raw){const r=nlRead(key);if(!r.ok)return false;if(r.raw!==raw){nlNotice('conflict');return false}return true}
+function nlSet(key,value){try{localStorage.setItem(key,value);return true}catch{nlNotice('write');return false}}
+// CAS within the lock rejects stale screens rather than merging incompatible cursors.
+async function saveSkillState(name,st,next, draft=null){
+ const snap=nlSnapshots.get(st);if(!snap||snap.name!==name){nlNotice('read');return false}
+ let encoded;try{encoded=JSON.stringify(nlValidateState(name,next))}catch{nlNotice('read');return false}
+ return nlLocked(()=>{
+  if(!nlMatch(nlKey(name),snap.raw))return false;
+  if(draft){if(!draft.ok||!nlMatch(draft.key,draft.raw))return false;if(!nlSet(draft.key,draft.value))return false;draft.raw=draft.value;}
+  if(!nlSet(nlKey(name),encoded)){if(draft)nlNotice('partial');return false}
+  // Keep the old object and snapshot on failure; retry cannot double-increment.
+  Object.keys(st).forEach(k=>delete st[k]);Object.assign(st,next);snap.raw=encoded;nlNotice('saved');return true;
+ });
+}
+function nlDraft(key){return {...nlRead(key),key}}
+async function nlSaveText(d,value){if(!d.ok){nlNotice('read');return false}return nlLocked(()=>{if(!nlMatch(d.key,d.raw)||!nlSet(d.key,value))return false;d.raw=value;nlNotice('saved');return true})}
+async function nlFinishLesson(level,i){return nlLocked(()=>{const d=nlDone();if(!d)return false;d[level+'-'+i]=1;if(!nlSet('nl-done',JSON.stringify(d)))return false;nlNotice('saved');return true})}
+function nlLevelNext(st,level){if(st.level===level)return {...st};const {_nlByLevel,...current}=st;const archive={..._nlByLevel,[st.level]:current};const target=archive[level]||nlBlank(level);delete archive[level];return {...target,_nlByLevel:archive}}
+// Reject rapid double clicks while awaiting the cross-tab lock.
+function nlAction(fn){let busy=false;return async(...args)=>{if(busy)return;busy=true;try{return await fn(...args)}finally{busy=false}}}
+
+let lang='ko';try{lang=localStorage.getItem('nl-ui-lang')==='en'?'en':'ko'}catch{}
+function applyLang(){document.documentElement.lang=lang;$$('[data-ko][data-en]').forEach(el=>el.textContent=el.dataset[lang]);$$('.lang').forEach(b=>b.classList.toggle('active',b.dataset.lang===lang));try{localStorage.setItem('nl-ui-lang',lang)}catch{nlNotice('write')}}
 
 const cultureThemes={
   modern:{
@@ -343,7 +391,7 @@ function buildLessonHTML(level,i,x){
  <div class="lesson-pane" data-pane="9"><h3>🔁 Review</h3><div class="review-check"><label><input type="checkbox"> Vocabulary reviewed</label><label><input type="checkbox"> Dialogue shadowed</label><label><input type="checkbox"> Grammar checked</label><label><input type="checkbox"> Writing completed</label></div><button type="button" class="primary" id="finishLesson" style="margin-top:12px">${lang==='ko'?'레슨 완료':'Complete lesson'}</button></div>`;
 }
 function openLevel(level){
- const done=JSON.parse(localStorage.getItem('nl-done')||'{}');
+ const done=nlDone();if(!done)return;
  const lessons=course[level];
  const rows=lessons.map((x,i)=>`<div class="lesson-row"><div class="num">${i+1}</div><div><b>${x.title}</b><small>${x.expr}</small></div><button type="button" class="mini-btn" onclick="openLesson('${level}',${i})">${done[level+'-'+i]?'✓':'Start'}</button></div>`).join('');
  const count=lessons.filter((_,i)=>done[level+'-'+i]).length;
@@ -363,10 +411,10 @@ window.openLesson=function(level,i){
  $('#listenMain').onclick=()=>speak(x.dialogue,.78); $('#shadow').onclick=()=>speak(x.expr,.68);
  $$('[data-listen-answer]').forEach(b=>b.onclick=()=>$('#listenFb').innerHTML=`<div class="feedback">${b.dataset.listenAnswer==='1'?'✓ Goed!':'Nog een keer.'}</div>`);
  $$('[data-quiz]').forEach(b=>b.onclick=()=>$('#quizFb').innerHTML=`<div class="feedback">${b.dataset.quiz==='1'?'✓ Goed!':'Nog een keer — probeer opnieuw.'}</div>`);
- const ta=$('#lessonWriting'); const wc=$('#lessonWC'); const key=`nl-write-${level}-${i}`; ta.value=localStorage.getItem(key)||'';
+ const ta=$('#lessonWriting'); const wc=$('#lessonWC'); const key=`nl-write-${level}-${i}`; const draft=nlDraft(key);ta.value=draft.raw??'';if(!draft.ok)ta.readOnly=true;
  const updateWC=()=>wc.textContent=`${(ta.value.trim().match(/\S+/g)||[]).length} woorden`; ta.oninput=updateWC; updateWC();
- $('#saveLessonWriting').onclick=()=>{localStorage.setItem(key,ta.value);wc.textContent+=' · opgeslagen ✓'};
- $('#finishLesson').onclick=()=>{let d=JSON.parse(localStorage.getItem('nl-done')||'{}');d[level+'-'+i]=1;localStorage.setItem('nl-done',JSON.stringify(d));openLevel(level)};
+ $('#saveLessonWriting').onclick=nlAction(async()=>{if(await nlSaveText(draft,ta.value)){updateWC();wc.textContent+=' · opgeslagen ✓'}});
+ $('#finishLesson').onclick=nlAction(async()=>{if(await nlFinishLesson(level,i))openLevel(level)});
 }
 
 const listeningBank={
@@ -408,12 +456,9 @@ const listeningBank={
  ]
 };
 
-function listenState(){
- return JSON.parse(localStorage.getItem('nl-listen-state')||'{"level":"A1","index":0,"score":0,"done":0}');
-}
-function saveListenState(s){localStorage.setItem('nl-listen-state',JSON.stringify(s))}
+function listenState(){return skillState('listen')}
 function currentListenLevel(){
- const d=JSON.parse(localStorage.getItem('nl-done')||'{}');
+ const d=nlDone();if(!d)return 'A1';
  const levels=['A1','A2','B1','B2','C1','C2'];
  let highest='A1';
  for(const lv of levels){ if(Object.keys(d).some(k=>k.startsWith(lv+'-'))) highest=lv; }
@@ -421,8 +466,7 @@ function currentListenLevel(){
 }
 
 function openListening(){
- let s=listenState();
- if(!listeningBank[s.level]) s={level:currentListenLevel(),index:0,score:0,done:0};
+ let s=listenState();if(!s)return;
  const q=listeningBank[s.level][s.index % listeningBank[s.level].length];
  const total=listeningBank[s.level].length;
  modal(`<h2>🎧 Luistertraining · ${s.level}</h2>
@@ -439,22 +483,12 @@ function openListening(){
  <button type="button" class="mini-btn" id="changeLevel">${lang==='ko'?'레벨 변경':'Change level'}</button>`);
  $('#slow').onclick=()=>speak(q.text,.65); $('#normal').onclick=()=>speak(q.text,.9);
  $('#showTranscript').onclick=()=>$('#transcript').classList.toggle('show');
- $$('[data-lanswer]').forEach(b=>b.onclick=()=>{
-   if($('#nextListen').classList.contains('hidden')){
-     const correct=Number(b.dataset.lanswer)===q.a;
-     if(correct){b.classList.add('good');s.score++;} s.done++;
-     $('#listenFb').innerHTML=`<div class="answer-exp"><b>${correct?'✓ Goed!':'Nog een keer.'}</b><p>${q.exp}</p></div>`;
-     $('#transcript').classList.add('show'); $('#nextListen').classList.remove('hidden'); saveListenState(s);
-   }
- });
- $('#nextListen').onclick=()=>{
-   s.index++;
-   if(s.index>=total){s.index=0; const order=['A1','A2','B1','B2','C1','C2']; const pos=order.indexOf(s.level); if(pos<5 && s.score>=Math.ceil(total*.7)){s.level=order[pos+1]} s.score=0; s.done=0;}
-   saveListenState(s); openListening();
- };
- $('#changeLevel').onclick=()=>{
+ const showListen=()=>{if(s._nlAnswered===undefined)return;const correct=s._nlAnswered===q.a;$$('[data-lanswer]').forEach(b=>{if(correct&&Number(b.dataset.lanswer)===s._nlAnswered)b.classList.add('good')});$('#listenFb').innerHTML=`<div class="answer-exp"><b>${correct?'✓ Goed!':'Nog een keer.'}</b><p>${q.exp}</p></div>`;$('#transcript').classList.add('show');$('#nextListen').classList.remove('hidden')};showListen();
+ const listenAnswer=nlAction(async b=>{if(s._nlAnswered!==undefined)return;const choice=Number(b.dataset.lanswer);if(await saveSkillState('listen',s,{...s,score:s.score+Number(choice===q.a),done:s.done+1,_nlAnswered:choice}))showListen()});$$('[data-lanswer]').forEach(b=>b.onclick=()=>listenAnswer(b));
+ $('#nextListen').onclick=nlAction(async()=>{if(s._nlAnswered===undefined)return;let next={...s,index:s.index+1};delete next._nlAnswered;if(next.index>=total){const pos=nlLevels.indexOf(s.level);if(pos<5&&s.score>=Math.ceil(total*.7)){const archived={...s,index:0};delete archived._nlAnswered;next=nlLevelNext(archived,nlLevels[pos+1])}else{next.index=0;next.score=0;next.done=0}}if(await saveSkillState('listen',s,next))openListening()});
+$('#changeLevel').onclick=()=>{
    modal(`<h2>${lang==='ko'?'듣기 레벨 선택':'Choose listening level'}</h2><div class="choice-grid">${['A1','A2','B1','B2','C1','C2'].map(l=>`<button type="button" class="choice" data-ll="${l}">${l}</button>`).join('')}</div>`);
-   $$('[data-ll]').forEach(b=>b.onclick=()=>{saveListenState({level:b.dataset.ll,index:0,score:0,done:0});openListening()})
+   const choose=nlAction(async b=>{if(await saveSkillState('listen',s,nlLevelNext(s,b.dataset.ll)))openListening()});$$('[data-ll]').forEach(b=>b.onclick=()=>choose(b));
  };
 }
 
@@ -482,34 +516,41 @@ B2:[['Formele e-mail','Vraag formeel om extra informatie.',70],['Standpunt','Sch
 C1:[['Analyse','Analyseer een risico en geef advies.',100],['Academisch','Vat een bevinding voorzichtig samen.',100],['Feedback','Formuleer diplomatieke kritiek.',100],['Media','Analyseer framing en woordkeuze.',100]],
 C2:[['Retoriek','Analyseer strategische ambiguïteit.',140],['Methodologie','Bekritiseer een causale claim.',140],['Register','Herschrijf voor twee doelgroepen.',140],['Pragmatiek','Analyseer impliciete betekenis.',140]]
 };
-function skillState(name){return JSON.parse(localStorage.getItem('nl-'+name+'-state')||'{"level":"A1","index":0,"score":0,"done":0}')}
-function saveSkillState(name,s){localStorage.setItem('nl-'+name+'-state',JSON.stringify(s))}
-function pickLevel(name,bank,cb){modal(`<h2>${lang==='ko'?'레벨 선택':'Choose level'}</h2><div class="choice-grid">${['A1','A2','B1','B2','C1','C2'].map(l=>`<button type="button" class="choice" data-skill-l="${l}">${l}</button>`).join('')}</div>`);$$('[data-skill-l]').forEach(b=>b.onclick=()=>{saveSkillState(name,{level:b.dataset.skillL,index:0,score:0,done:0});cb()})}
-
+function pickLevel(name,bank,cb,st){
+ if(!st)return;
+ modal(`<h2>${lang==='ko'?'레벨 선택':'Choose level'}</h2><div class="choice-grid">${nlLevels.map(l=>`<button type="button" class="choice" data-skill-l="${l}">${l}</button>`).join('')}</div>`);
+ const choose=nlAction(async b=>{if(await saveSkillState(name,st,nlLevelNext(st,b.dataset.skillL)))cb()});
+ $$('[data-skill-l]').forEach(b=>b.onclick=()=>choose(b));
+}
 function openSpeaking(){
- let st=skillState('speak');let arr=speakingBank[st.level],it=arr[st.index%arr.length];
+ let st=skillState('speak');if(!st)return;let arr=speakingBank[st.level],it=arr[st.index%arr.length];
  modal(`<h2>🎙️ Spreken · ${st.level}</h2><div class="skill-meta"><span class="skill-chip">${it[0]}</span><span class="skill-chip">${st.index+1}/${arr.length}</span></div><div class="skill-progress"><i style="width:${st.index/arr.length*100}%"></i></div><div class="prompt-card"><b>${lang==='ko'?'말하기 과제':'Speaking task'}</b><p>${it[1]}</p></div><div class="model-card"><b>Model</b><p>${it[2]}</p><button type="button" class="mini-btn" id="hearSpeak">🔊</button></div><p>${lang==='ko'?'모범 문장을 두 번 따라 말한 뒤 자신의 답을 말하세요.':'Repeat the model twice, then give your own answer.'}</p><button type="button" class="primary" id="sDone">${lang==='ko'?'완료 & 다음':'Complete & next'}</button> <button type="button" class="mini-btn" id="sLevel">${lang==='ko'?'레벨 변경':'Change level'}</button><div class="skill-score"><div><b>${st.done}</b><small>done</small></div><div><b>${st.level}</b><small>level</small></div><div><b>${Math.round(st.done/arr.length*100)}%</b><small>progress</small></div></div>`);
- $('#hearSpeak').onclick=()=>speak(it[2],.72);$('#sDone').onclick=()=>{st.done++;st.index=(st.index+1)%arr.length;saveSkillState('speak',st);openSpeaking()};$('#sLevel').onclick=()=>pickLevel('speak',speakingBank,openSpeaking)
+ $('#hearSpeak').onclick=()=>speak(it[2],.72);$('#sDone').onclick=nlAction(async()=>{if(await saveSkillState('speak',st,{...st,done:st.done+1,index:(st.index+1)%arr.length}))openSpeaking()});$('#sLevel').onclick=()=>pickLevel('speak',speakingBank,openSpeaking,st)
 }
 
 function openWriting(){
- let st=skillState('write');let arr=writingBank[st.level],it=arr[st.index%arr.length],key=`nl-write-${st.level}-${st.index}`;
- modal(`<h2>✍️ Schrijven · ${st.level}</h2><div class="skill-meta"><span class="skill-chip">${it[0]}</span><span class="skill-chip">${st.index+1}/${arr.length}</span></div><div class="prompt-card"><b>${lang==='ko'?'쓰기 과제':'Writing task'}</b><p>${it[1]}</p><small>${lang==='ko'?`최소 ${it[2]}단어`:`At least ${it[2]} words`}</small></div><textarea id="skillW" class="field" rows="9">${localStorage.getItem(key)||''}</textarea><div id="skillWC" class="answer-exp"></div><button type="button" class="primary" id="saveSkillW">${lang==='ko'?'저장':'Save'}</button> <button type="button" class="primary" id="nextSkillW">${lang==='ko'?'완료 & 다음':'Complete & next'}</button> <button type="button" class="mini-btn" id="wLevel">${lang==='ko'?'레벨 변경':'Change level'}</button>`);
- const ta=$('#skillW'),wc=$('#skillWC');const up=()=>{let n=(ta.value.trim().match(/\S+/g)||[]).length;wc.textContent=`${n} woorden · ${n>=it[2]?'✓ target reached':it[2]-n+' more'}`};ta.oninput=up;up();$('#saveSkillW').onclick=()=>localStorage.setItem(key,ta.value);$('#nextSkillW').onclick=()=>{localStorage.setItem(key,ta.value);st.done++;st.index=(st.index+1)%arr.length;saveSkillState('write',st);openWriting()};$('#wLevel').onclick=()=>pickLevel('write',writingBank,openWriting)
+ let st=skillState('write');if(!st)return;let arr=writingBank[st.level],it=arr[st.index%arr.length],key=`nl-write-${st.level}-${st.index}`;
+ modal(`<h2>✍️ Schrijven · ${st.level}</h2><div class="skill-meta"><span class="skill-chip">${it[0]}</span><span class="skill-chip">${st.index+1}/${arr.length}</span></div><div class="prompt-card"><b>${lang==='ko'?'쓰기 과제':'Writing task'}</b><p>${it[1]}</p><small>${lang==='ko'?`최소 ${it[2]}단어`:`At least ${it[2]} words`}</small></div><textarea id="skillW" class="field" rows="9"></textarea><div id="skillWC" class="answer-exp"></div><button type="button" class="primary" id="saveSkillW">${lang==='ko'?'저장':'Save'}</button> <button type="button" class="primary" id="nextSkillW">${lang==='ko'?'완료 & 다음':'Complete & next'}</button> <button type="button" class="mini-btn" id="wLevel">${lang==='ko'?'레벨 변경':'Change level'}</button>`);
+ const ta=$('#skillW'),wc=$('#skillWC'),draft=nlDraft(key);ta.value=draft.raw??'';if(!draft.ok)ta.readOnly=true;
+ const up=()=>{let n=(ta.value.trim().match(/\S+/g)||[]).length;wc.textContent=`${n} woorden · ${n>=it[2]?'✓ target reached':it[2]-n+' more'}`};ta.oninput=up;up();
+ const act=nlAction(async complete=>{if(!draft.ok)return;const value=ta.value;ta.readOnly=true;try{if(complete){if(await saveSkillState('write',st,{...st,done:st.done+1,index:(st.index+1)%arr.length},Object.assign(draft,{value})))openWriting()}else if(await nlSaveText(draft,value)){up();wc.textContent+=' · opgeslagen ✓'}}finally{ta.readOnly=false}});
+ $('#saveSkillW').onclick=()=>act(false);$('#nextSkillW').onclick=()=>act(true);$('#wLevel').onclick=()=>pickLevel('write',writingBank,openWriting,st)
 }
 
 function openReading(){
- let st=skillState('read');let arr=readingBank[st.level],it=arr[st.index%arr.length];
+ let st=skillState('read');if(!st)return;let arr=readingBank[st.level],it=arr[st.index%arr.length];
  modal(`<h2>📖 Lezen · ${st.level}</h2><div class="skill-meta"><span class="skill-chip">${it[0]}</span><span class="skill-chip">${st.index+1}/${arr.length}</span></div><div class="reading-card">${it[1]}</div><h3>Begripsvraag</h3><p>${it[2]}</p><div class="choice-grid">${it[3].map((c,i)=>`<button type="button" class="choice" data-r="${i}">${c}</button>`).join('')}</div><div id="rFb"></div><button type="button" class="primary hidden" id="rNext">${lang==='ko'?'다음':'Next'}</button> <button type="button" class="mini-btn" id="rLevel">${lang==='ko'?'레벨 변경':'Change level'}</button>`);
- $$('[data-r]').forEach(b=>b.onclick=()=>{if($('#rNext').classList.contains('hidden')){let ok=Number(b.dataset.r)===it[4];if(ok)st.score++;st.done++;saveSkillState('read',st);$('#rFb').innerHTML=`<div class="answer-exp">${ok?'✓ Goed!':'Nog een keer.'}</div>`;$('#rNext').classList.remove('hidden')}});$('#rNext').onclick=()=>{st.index=(st.index+1)%arr.length;saveSkillState('read',st);openReading()};$('#rLevel').onclick=()=>pickLevel('read',readingBank,openReading)
+ const showAnswer=()=>{if(st._nlAnswered===undefined)return;$('#rFb').textContent=st._nlAnswered===it[4]?'✓ Goed!':'Nog een keer.';$('#rNext').classList.remove('hidden')};showAnswer();
+ const answer=nlAction(async b=>{if(st._nlAnswered!==undefined)return;const choice=Number(b.dataset.r);if(await saveSkillState('read',st,{...st,score:st.score+Number(choice===it[4]),done:st.done+1,_nlAnswered:choice}))showAnswer()});$$('[data-r]').forEach(b=>b.onclick=()=>answer(b));
+ $('#rNext').onclick=nlAction(async()=>{if(st._nlAnswered===undefined)return;const next={...st,index:(st.index+1)%arr.length};delete next._nlAnswered;if(await saveSkillState('read',st,next))openReading()});$('#rLevel').onclick=()=>pickLevel('read',readingBank,openReading,st)
 }
 function openVocab(){
  modal(`<h2>📖 Kernwoorden</h2><div class="phrase"><b>gezellig</b> — pleasant, sociable, cosy<br><small>Het was een gezellige avond.</small></div><div class="phrase"><b>afspraak</b> — appointment / arrangement<br><small>Ik heb morgen een afspraak.</small></div><div class="phrase"><b>boodschappen</b> — groceries / shopping<br><small>Ik doe boodschappen.</small></div><div class="phrase"><b>gemeente</b> — municipality<br><small>Ik schrijf me in bij de gemeente.</small></div>`)
 }
 function openProfile(){
- const p=localStorage.getItem('nl-profile')||''; const done=Object.keys(JSON.parse(localStorage.getItem('nl-done')||'{}')).length;
- modal(`<h2>👤 Mijn profiel</h2><input class="field" id="pn" placeholder="Name / nickname" value="${p.replace(/"/g,'&quot;')}"><div class="profile-stat"><div><b>${done}</b><small>lessons</small></div><div><b>${Math.min(100,Math.round(done/72*100))}%</b><small>progress</small></div><div><b>A1–C2</b><small>CEFR</small></div></div><p>${lang==='ko'?'학습 기록은 이 기기의 브라우저에 저장됩니다.':'Progress is saved in this browser on this device.'}</p><button type="button" class="primary" id="saveP">Save</button>`);
- $('#saveP').onclick=()=>{localStorage.setItem('nl-profile',$('#pn').value);closeModal()}
+ const p=nlDraft('nl-profile'),d=nlDone();if(!p.ok||!d)return;const done=Object.values(d).filter(Boolean).length;
+ modal(`<h2>👤 Mijn profiel</h2><input class="field" id="pn" placeholder="Name / nickname"><div class="profile-stat"><div><b>${done}</b><small>lessons</small></div><div><b>${Math.min(100,Math.round(done/72*100))}%</b><small>progress</small></div><div><b>A1–C2</b><small>CEFR</small></div></div><p>${lang==='ko'?'학습 기록은 이 기기의 브라우저에 저장됩니다.':'Progress is saved in this browser on this device.'}</p><button type="button" class="primary" id="saveP">Save</button>`);
+ $('#pn').value=p.raw??'';$('#saveP').onclick=nlAction(async()=>{if(await nlSaveText(p,$('#pn').value))closeModal()})
 }
 $$('.lang').forEach(b=>b.onclick=()=>{lang=b.dataset.lang;applyLang()});$$('.theme').forEach(b=>b.onclick=()=>{$$('.theme').forEach(x=>x.classList.remove('active'));b.classList.add('active');openCultureTheme(b.dataset.theme)});$$('[data-level]').forEach(b=>b.onclick=()=>openLevel(b.dataset.level));$$('[data-topic]').forEach(b=>b.onclick=()=>openTopic(b.dataset.topic));$('#startA1').onclick=()=>openLevel('A1');$('#listenTool').onclick=openListening;$('#speakTool').onclick=openSpeaking;$('#writeTool').onclick=openWriting;$('#readTool').onclick=openReading;$('#vocabTool').onclick=openVocab;
 $$('[data-nav]').forEach(b=>b.onclick=()=>{$$('[data-nav]').forEach(x=>x.classList.remove('active'));b.classList.add('active');const n=b.dataset.nav;if(n==='home')window.scrollTo({top:0,behavior:'smooth'});if(n==='lessons')$('#roadmap').scrollIntoView({behavior:'smooth'});if(n==='listen')openListening();if(n==='write')openWriting();if(n==='culture')$('#culture').scrollIntoView({behavior:'smooth'});if(n==='profile')openProfile()});
